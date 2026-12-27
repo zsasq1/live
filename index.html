@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="robots" content="noindex">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; media-src blob: mediastream:; connect-src wss://broker.emqx.io:8084 wss://broker.hivemq.com:8884 wss://test.mosquitto.org:8081">
+<title>Трансляция</title>
+<style>
+  * { box-sizing: border-box; margin: 0 }
+  html, body { height: 100%; background: #0b0d10; color: #e9edf1; font: 17px/1.45 system-ui, sans-serif; overflow: hidden }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #0b0d10 }
+  #say { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; text-align: center }
+  #say p { max-width: 22em }
+  #say.over { background: rgba(11, 13, 16, .72) }
+  button { font: inherit; min-height: 48px; padding: 0 20px; border: 0; border-radius: 24px; color: #0b0d10; background: #e9edf1 }
+  #full { position: fixed; right: calc(16px + env(safe-area-inset-right)); bottom: calc(16px + env(safe-area-inset-bottom)); background: rgba(233, 237, 241, .85) }
+  [hidden] { display: none !important }
+</style>
+</head>
+<body>
+<video id="video" autoplay muted playsinline></video>
+<div id="say" role="status"><p id="text">Подключаюсь…</p><button id="again" hidden>Подключиться снова</button></div>
+<button id="full" hidden>На весь экран</button>
+<script>
+'use strict'
+const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt', 'wss://test.mosquitto.org:8081/mqtt']
+const STUN = ['stun:stun.cloudflare.com:3478', 'stun:stun.nextcloud.com:3478', 'stun:stun.sipnet.ru:3478']
+const $ = id => document.getElementById(id)
+const video = $('video'), enc = new TextEncoder(), dec = new TextDecoder()
+const [room, secret] = location.hash.slice(1).split('.')
+const me = [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toString(16).padStart(2, '0')).join('')
+const sockets = new Set(), seen = new Set()
+let key, pc, n = 0, over = false, helloTimer, giveUpTimer, tries = 0
+
+function say(text, button) {
+  $('text').textContent = text
+  $('say').hidden = !text
+  $('say').classList.toggle('over', !!video.srcObject)
+  $('again').hidden = !button
+}
+function finish(text, button) {
+  over = true
+  clearInterval(helloTimer); clearTimeout(giveUpTimer)
+  if (pc) pc.close()
+  pc = null
+  $('full').hidden = true
+  say(text, button)
+}
+
+// MQTT 3.1.1, as much as is needed
+const str = s => { const b = enc.encode(s); return [b.length >> 8, b.length & 255, ...b] }
+function packet(head, body) {
+  const out = [head]
+  let l = body.length
+  do { out.push((l & 127) | (l > 127 ? 128 : 0)); l >>= 7 } while (l)
+  return new Uint8Array([...out, ...body])
+}
+async function publish(message) {
+  const topic = room + '/p', iv = crypto.getRandomValues(new Uint8Array(12))
+  const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(topic) }, key, enc.encode(JSON.stringify(message)))
+  const p = packet(0x30, [...str(topic), ...iv, ...new Uint8Array(sealed)])
+  for (const s of sockets) if (s.readyState === 1) s.send(p)
+}
+function attend(url) {
+  const s = new WebSocket(url, 'mqtt')
+  let rest = new Uint8Array(0), ping
+  s.binaryType = 'arraybuffer'
+  s.onopen = () => {
+    s.send(packet(0x10, [...str('MQTT'), 4, 2, 0, 60, ...str('w' + me + Math.random().toString(36).slice(2, 7))]))
+    ping = setInterval(() => s.send(new Uint8Array([0xC0, 0])), 30000)
+  }
+  s.onmessage = e => {
+    const all = new Uint8Array(rest.length + e.data.byteLength)
+    all.set(rest); all.set(new Uint8Array(e.data), rest.length)
+    rest = all
+    while (rest.length >= 2) {
+      let l = 0, at = 1, b
+      do { if (at >= rest.length) return; b = rest[at]; l |= (b & 127) << (7 * (at - 1)); at++ } while (b & 128 && at < 5)
+      if (rest.length < at + l) return
+      const type = rest[0] >> 4, body = rest.slice(at, at + l)
+      rest = rest.slice(at + l)
+      if (type === 2) { s.send(packet(0x82, [0, 1, ...str(room + '/v'), 0])); sockets.add(s); if (!pc) hello() }
+      if (type === 3) { const t = (body[0] << 8) | body[1]; hear(body.slice(2 + t)) }
+    }
+  }
+  s.onclose = () => { clearInterval(ping); sockets.delete(s); if (!over) setTimeout(attend, 3000, url) }
+}
+
+async function hear(sealed) {
+  const iv = sealed.slice(0, 12), mark = iv.join()
+  if (seen.has(mark)) return // the same message comes through every broker
+  seen.add(mark)
+  let m
+  try {
+    m = JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(room + '/v') }, key, sealed.slice(12))))
+  } catch { return }
+  if (over) return
+  if (m.t === 'bye') return finish('Трансляция закончилась.')
+  if (m.v !== me) return
+  if (m.t === 'moved') return finish('Трансляция открыта в другом окне.', true)
+  if (m.t === 'offer' && m.n === n && !pc) answer(m)
+}
+
+function hello() { if (!over && !pc) publish({ t: 'hello', v: me, n }) }
+function connect() {
+  over = false
+  if (pc) pc.close()
+  pc = null
+  n++
+  clearInterval(helloTimer); clearTimeout(giveUpTimer)
+  helloTimer = setInterval(hello, 2000)
+  giveUpTimer = setTimeout(() => finish('Телефон с очками не отвечает. Нажми «🔴 Трансляция» в боте ещё раз.', true), 45000)
+  hello()
+}
+function retry() {
+  if (over) return
+  if (++tries > 3) return finish('Не получается соединиться напрямую. Выключи или включи VPN и попробуй снова, либо нажми в боте «🎞 Роликами в чат».', true)
+  say('Связь прервалась, подключаюсь снова…')
+  connect()
+}
+
+async function answer(m) {
+  clearInterval(helloTimer); clearTimeout(giveUpTimer)
+  const c = pc = new RTCPeerConnection({ iceServers: [{ urls: STUN }], bundlePolicy: 'max-bundle' })
+  const mine = () => c === pc && !over
+  say('Соединяюсь с очками…')
+  giveUpTimer = setTimeout(() => mine() && retry(), 20000)
+  c.ontrack = e => {
+    if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0
+    if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0
+    video.srcObject = new MediaStream([e.track])
+    video.play().catch(() => {})
+  }
+  c.onconnectionstatechange = () => {
+    if (!mine()) return
+    if (c.connectionState === 'connected') { clearTimeout(giveUpTimer); if (!video.videoWidth) say('Жду картинку: очки включают камеру. Это до 30 секунд.') ; else say('') }
+    if (c.connectionState === 'failed') retry()
+    if (c.connectionState === 'disconnected') say('Связь пропала, жду…')
+  }
+  try {
+    await c.setRemoteDescription({ type: 'offer', sdp: m.sdp })
+    await c.setLocalDescription(await c.createAnswer())
+    // Every way to reach this browser goes with the answer; a silent STUN server must not hold it up.
+    await new Promise(done => {
+      if (c.iceGatheringState === 'complete') return done()
+      c.onicegatheringstatechange = () => c.iceGatheringState === 'complete' && done()
+      setTimeout(done, 2500)
+    })
+    if (mine()) publish({ t: 'answer', v: me, n: m.n, sdp: c.localDescription.sdp })
+  } catch (e) {
+    if (mine()) finish('Этот браузер не может показать трансляцию. Открой ссылку в Chrome или Safari.')
+  }
+}
+
+// Chrome plays a black 2×2 picture when a track stops: that is not the glasses.
+video.onplaying = video.onresize = () => {
+  if (over || !pc || video.videoWidth < 16) return
+  tries = 0
+  say('')
+  $('full').hidden = !(document.fullscreenEnabled || video.webkitEnterFullscreen)
+}
+$('again').onclick = () => { tries = 0; say('Подключаюсь…'); connect() }
+$('full').onclick = () => document.fullscreenEnabled ? (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen()) : video.webkitEnterFullscreen()
+document.addEventListener('fullscreenchange', () => $('full').textContent = document.fullscreenElement ? 'Свернуть' : 'На весь экран')
+document.addEventListener('visibilitychange', () => { if (!document.hidden && video.srcObject) video.play().catch(() => {}) })
+
+;(async () => {
+  try {
+    const raw = Uint8Array.from(atob(secret.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
+    key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt'])
+  } catch { return finish('Ссылка неполная. Открой её кнопкой «▶️ Смотреть» в боте.') }
+  BROKERS.forEach(attend)
+  connect()
+})()
+</script>
+</body>
+</html>
