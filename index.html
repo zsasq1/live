@@ -123,10 +123,10 @@ function retry() {
 
 async function answer(m) {
   clearInterval(helloTimer); clearTimeout(giveUpTimer)
-  const c = pc = new RTCPeerConnection({ iceServers: [{ urls: STUN }], bundlePolicy: 'max-bundle' })
+  const c = pc = new RTCPeerConnection({ iceServers: [{ urls: STUN }, ...(m.ice || [])], bundlePolicy: 'max-bundle' })
   const mine = () => c === pc && !over
   say('Соединяюсь с очками…')
-  giveUpTimer = setTimeout(() => mine() && retry(), 20000)
+  giveUpTimer = setTimeout(() => mine() && retry(), m.ice ? 30000 : 20000)
   c.ontrack = e => {
     if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0
     if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0
@@ -146,7 +146,8 @@ async function answer(m) {
     await new Promise(done => {
       if (c.iceGatheringState === 'complete') return done()
       c.onicegatheringstatechange = () => c.iceGatheringState === 'complete' && done()
-      setTimeout(done, 2500)
+      if (m.ice) c.onicecandidate = e => e.candidate && / typ relay/.test(e.candidate.candidate) && setTimeout(done, 500)
+      setTimeout(done, m.ice ? 8000 : 2500)
     })
     if (mine()) publish({ t: 'answer', v: me, n: m.n, sdp: c.localDescription.sdp })
   } catch (e) {
